@@ -28,7 +28,7 @@ Sorted by kernel version (major.minor.patch), ascending. Rows with the same vers
 | Kernel                                                 | Devices                                                          |
 |--------------------------------------------------------|------------------------------------------------------------------|
 | `5.10.236-android12-9-00014-gb97c62c4e7d1`             | Sony Xperia 5 IV (SO-54C / PDX-224)                              |
-| `5.10.236-android12-9-00006-g71f3aedc8b92`             | Honor 90 (REA-NX9 / REA-N39) · fork profile, needs on-device verification |
+| `5.10.236-android12-9-00006-g71f3aedc8b92-ab14427738`  | Honor 90 (REA-NX9 / REA-N39) · fork profile, needs on-device verification |
 | `5.15.41-android13-8-g8dc4c75ab7d8-ab1673212412`       | MEIZU 20 Pro · Shizuku recommended                               |
 | `5.15.119-android13-8-g6ff5097ee32a-ab1764665171`      | MEIZU 21 Note                                                    |
 | `5.15.167-android13-8-00017-gb1f32b310a30-ab12826353`  | Red Magic 8 Pro                                                  |
