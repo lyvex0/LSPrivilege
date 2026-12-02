@@ -1,7 +1,7 @@
 package org.lsposed.lsprivilege.shizuku
 
 import android.content.Context
-import android.os.Process
+import android.os.Process as AndroidProcess
 import android.system.Os
 import org.lsposed.lsprivilege.data.ManagerScanner
 import java.io.File
@@ -165,8 +165,8 @@ class GhostLockScriptRunner(
     }
 
     private fun preflight(): Int {
-        if (Process.myUid() != Process.SHELL_UID) {
-            log("<-> error: GhostLock needs the Shizuku shell uid (got ${Process.myUid()})")
+        if (AndroidProcess.myUid() != AndroidProcess.SHELL_UID) {
+            log("<-> error: GhostLock needs the Shizuku shell uid (got ${AndroidProcess.myUid()})")
             return 1
         }
         val status = readText(File("/proc/self/status"))
@@ -239,7 +239,7 @@ class GhostLockScriptRunner(
     }
 
     private fun watch(
-        process: Process,
+        process: java.lang.Process,
         rundir: File,
         status: (String, String) -> Unit,
     ): Int {
@@ -474,7 +474,7 @@ class GhostLockScriptRunner(
     }
 
     private fun findChainProcess(): Int? {
-        val self = Process.myPid()
+        val self = AndroidProcess.myPid()
         for (entry in File("/proc").list().orEmpty()) {
             val pid = entry.toIntOrNull() ?: continue
             if (pid == self) continue
