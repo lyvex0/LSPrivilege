@@ -12,6 +12,7 @@ object ManagerScanner {
     val BUILTIN = listOf(
         "me.weishu.kernelsu.pr",
         "me.weishu.kernelsu",
+        "com.rifsxd.ksunext",
         "com.sukisu.ultra.pr",
         "com.sukisu.ultra",
         "com.resukisu.resukisu",

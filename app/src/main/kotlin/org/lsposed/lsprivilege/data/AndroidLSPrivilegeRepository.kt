@@ -21,6 +21,7 @@ import org.lsposed.lsprivilege.domain.model.ProfileConfig
 import org.lsposed.lsprivilege.domain.model.UserProfileFile
 import org.lsposed.lsprivilege.domain.repository.LSPrivilegeRepository
 import org.lsposed.lsprivilege.domain.repository.ProfileConfigController
+import org.lsposed.lsprivilege.shizuku.GhostLockScriptRunner
 import org.lsposed.lsprivilege.shizuku.ShizukuExploitRunner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -408,7 +409,16 @@ class AndroidLSPrivilegeRepository(context: Context) : LSPrivilegeRepository {
 
     override suspend fun runExploit(pair: CpuPair, onLog: (String) -> Unit): Int =
         withDebugAttackLog("direct", onLog) { archivedLog, debugDir, writeSidecar ->
-            runExploitBinary(pair, "liblsprivilege.so", archivedLog, debugDir, writeSidecar)
+            val release = System.getProperty("os.version", "").orEmpty()
+            if (GhostLockScriptRunner.supports(appContext, release)) {
+                /* The Honor 90 chain only exists as the shell-domain binary
+                 * bundle; running it from the app uid would miss the Shizuku
+                 * environment (uid 2000, Seccomp=0) it was verified in. */
+                archivedLog("<-> error: the Honor 90 chain requires Shizuku")
+                1
+            } else {
+                runExploitBinary(pair, "liblsprivilege.so", archivedLog, debugDir, writeSidecar)
+            }
         }
 
     override suspend fun runExploitWithShizuku(pair: CpuPair, onLog: (String) -> Unit): Int {

@@ -64,6 +64,19 @@ class LSPrivilegeUserService(private val context: Context) : ILSPrivilegeUserSer
                     callback.onLog("<s> kernel does not require Shizuku; running on user request")
                 }
 
+                /* Honor 90: the in-app select_stack route does not match this
+                 * kernel (the stale waiter sits outside the pselect fd_sets).
+                 * Run the same prebuilt exploit + KSU bundle the adb script
+                 * verified on this device instead. */
+                if (GhostLockScriptRunner.supports(context, release)) {
+                    callback.onLog("<b> GhostLock: device-verified script chain")
+                    return@runCatching GhostLockScriptRunner(context) { line ->
+                        callback.onLog(line)
+                    }.run(debugDir) { step, state ->
+                        statusCallback.onStatus(step, state)
+                    }
+                }
+
                 val binary = File(context.applicationInfo.nativeLibraryDir, "liblsprivilege.so")
                 require(binary.isFile) { "missing LSPrivilege binary: ${binary.absolutePath}" }
 
