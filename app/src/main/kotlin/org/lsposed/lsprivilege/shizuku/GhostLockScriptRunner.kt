@@ -49,7 +49,6 @@ class GhostLockScriptRunner(
         private const val TOTAL_TIMEOUT_MS = 6 * 60 * 1000L
         private const val POST_MODULE_TIMEOUT_MS = 5 * 60 * 1000L
         private const val ENFORCE_TIMEOUT_MS = 5 * 60 * 1000L
-        private const val DEAD_EXPLOIT_GRACE_MS = 15 * 1000L
 
         private val PAYLOADS = listOf(
             "exploit",
@@ -101,7 +100,7 @@ class GhostLockScriptRunner(
 
             val exploit = File(rundir, "exploit")
             val glLog = File(rundir, "gl.log")
-            val process = ProcessBuilder(exploit.absolutePath)
+            ProcessBuilder(exploit.absolutePath)
                 .directory(rundir)
                 .redirectErrorStream(true)
                 .redirectOutput(glLog)
@@ -151,7 +150,7 @@ class GhostLockScriptRunner(
                 start()
             }
 
-            val outcome = watch(process, rundir, status)
+            val outcome = watch(rundir, status)
             /* Let the tailer flush the last loader lines before it stops. */
             Thread.sleep(400)
             tailer.interrupt()
@@ -239,24 +238,31 @@ class GhostLockScriptRunner(
     }
 
     private fun watch(
-        process: java.lang.Process,
         rundir: File,
         status: (String, String) -> Unit,
     ): Int {
         val glLog = File(rundir, "gl.log")
         val ksuLog = File(rundir, "ksu_load.log")
         val started = System.currentTimeMillis()
-        var diedAt = 0L
+        val bootId = readText(File("/proc/sys/kernel/random/boot_id")).trim()
         var moduleAt = 0L
         var loaderDone = false
         var aborted = false
+        var rebooted = false
 
         while (true) {
             val now = System.currentTimeMillis()
             val ksu = readText(ksuLog)
-            if (ksu.contains("KSU_LOAD_DONE")) loaderDone = true
-            if (ABORT_MARKERS.any { ksu.contains(it) }) {
+            val gl = readText(glLog)
+            if (ksu.contains("KSU_LOAD_DONE") || gl.contains("KSU_LOAD_DONE")) loaderDone = true
+            if (ABORT_MARKERS.any { ksu.contains(it) || gl.contains(it) }) {
                 aborted = true
+                break
+            }
+            if (bootId.isNotEmpty() &&
+                readText(File("/proc/sys/kernel/random/boot_id")).trim().let { it.isNotEmpty() && it != bootId }
+            ) {
+                rebooted = true
                 break
             }
 
@@ -269,15 +275,12 @@ class GhostLockScriptRunner(
                 status("w3a", "in_progress")
             }
 
-            if (process.isAlive) {
-                diedAt = 0L
-            } else if (diedAt == 0L) {
-                diedAt = now
-            }
-
+            /* Do not treat the parent exploit exiting as a dead chain: its
+             * anchor and loader children are reparented and keep working, as
+             * they do in release/setup.sh. A miss is decided by the timeout,
+             * an abort marker or a reboot. */
             if (loaderDone) break
             if (module && now - moduleAt > POST_MODULE_TIMEOUT_MS) break
-            if (!module && diedAt != 0L && now - diedAt > DEAD_EXPLOIT_GRACE_MS) break
             if (now - started > TOTAL_TIMEOUT_MS) {
                 log("<-> GhostLock: overall timeout")
                 break
@@ -286,6 +289,10 @@ class GhostLockScriptRunner(
         }
 
         val module = moduleLoaded()
+        if (rebooted) {
+            log("<-> GhostLock: the device rebooted mid-run; run it again when it is back")
+            return 1
+        }
         if (aborted) {
             log("<-> GhostLock: the loader aborted (see ksu_load.log)")
             requestReboot(rundir)
