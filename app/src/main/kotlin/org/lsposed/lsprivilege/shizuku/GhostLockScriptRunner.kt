@@ -41,6 +41,7 @@ class GhostLockScriptRunner(
         private const val ASSET_DIR = "ghostlock"
         private const val BASE_DIR = "/data/local/tmp/lsprivilege"
         private const val TEMPLATE_NAME = "ksu_loader.tmpl"
+        private const val LOCK_NAME = "ghostlock_active_run"
         private const val MODE_0755 = 0x1ED
         private const val MODE_0644 = 0x1A4
 
@@ -60,6 +61,19 @@ class GhostLockScriptRunner(
             "ksu_rules",
         )
         private val EXECUTABLES = setOf("exploit", "ksud", "load_ko", "magiskpolicy", "kmsg_dumper")
+
+        /* Command lines of every process the chain can leave behind. Our staged
+         * exploit keeps its rundir path (which contains ksu_run_); the anchor,
+         * loader runner and cmd watcher cloak themselves. */
+        private val CHAIN_MARKERS = listOf(
+            "gl_exploit",
+            "ksu_loader.sh",
+            "ksu_run_",
+            "ksanch0r",
+            "ksuldrn",
+            "ksucmdwatch",
+            "gl_parked",
+        )
 
 
         private val ABORT_MARKERS = listOf(
@@ -88,6 +102,8 @@ class GhostLockScriptRunner(
 
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(Date())
         val rundir = File(BASE_DIR, "ksu_run_$stamp")
+        if (!acquireLock(rundir)) return 1
+        var launched = false
         val status: (String, String) -> Unit = { step, state ->
             runCatching { onStep(step, state) }
             Unit
@@ -113,6 +129,7 @@ class GhostLockScriptRunner(
                     environment()["TMPDIR"] = rundir.absolutePath
                 }
                 .start()
+            launched = true
             log("<b> exploit running (log: ${glLog.absolutePath})")
 
             val sink: (String) -> Unit = { line ->
@@ -156,8 +173,10 @@ class GhostLockScriptRunner(
             tailer.interrupt()
             runCatching { tailer.join(1000) }
             copyDebug(rundir, debugDir)
+            if (outcome == 0) releaseLock(rundir)
             outcome
         } catch (error: Throwable) {
+            if (!launched) runCatching { releaseLock(rundir) }
             log("<-> GhostLock error: ${error::class.java.simpleName}: ${error.message}")
             1
         }
@@ -189,6 +208,50 @@ class GhostLockScriptRunner(
         stopManagers()
         return 0
     }
+
+    /**
+     * A crash or a dropped UserService can leave the exploit/loader alive with
+     * the global boot_id hijacked. Two concurrent chains corrupt kernel memory,
+     * so refuse a second run until the device reboots. The lock records the
+     * boot_id and is ignored automatically once the device has rebooted.
+     */
+    private fun acquireLock(rundir: File): Boolean {
+        val lock = File(BASE_DIR, LOCK_NAME)
+        val currentBoot = bootId()
+        if (lock.isFile) {
+            val lines = runCatching { lock.readLines() }.getOrDefault(emptyList())
+            val lockedDir = lines.getOrNull(0).orEmpty()
+            val lockedBoot = lines.getOrNull(1).orEmpty()
+            if (lockedBoot.isNotEmpty() && currentBoot.isNotEmpty() && lockedBoot != currentBoot) {
+                log("<s> clearing stale GhostLock lock from a previous boot")
+                runCatching { lock.delete() }
+            } else {
+                log(
+                    "<-> a GhostLock run is already marked active" +
+                        (if (lockedDir.isNotEmpty()) " ($lockedDir)" else "") +
+                        "; reboot the phone before retrying",
+                )
+                return false
+            }
+        }
+        runCatching {
+            File(BASE_DIR).mkdirs()
+            lock.writeText("${rundir.absolutePath}\n$currentBoot\n")
+        }.onFailure {
+            log("<s> warning: cannot write ${lock.absolutePath}: ${it.message}")
+        }
+        return true
+    }
+
+    private fun releaseLock(rundir: File) {
+        val lock = File(BASE_DIR, LOCK_NAME)
+        if (!lock.isFile) return
+        val lockedDir = runCatching { lock.readLines().firstOrNull().orEmpty() }.getOrDefault("")
+        if (lockedDir == rundir.absolutePath) runCatching { lock.delete() }
+    }
+
+    private fun bootId(): String =
+        readText(File("/proc/sys/kernel/random/boot_id")).trim()
 
     private fun stage(rundir: File) {
         if (!rundir.isDirectory && !rundir.mkdirs()) {
@@ -244,7 +307,7 @@ class GhostLockScriptRunner(
         val glLog = File(rundir, "gl.log")
         val ksuLog = File(rundir, "ksu_load.log")
         val started = System.currentTimeMillis()
-        val bootId = readText(File("/proc/sys/kernel/random/boot_id")).trim()
+        val bootId = bootId()
         var moduleAt = 0L
         var loaderDone = false
         var aborted = false
@@ -260,7 +323,7 @@ class GhostLockScriptRunner(
                 break
             }
             if (bootId.isNotEmpty() &&
-                readText(File("/proc/sys/kernel/random/boot_id")).trim().let { it.isNotEmpty() && it != bootId }
+                this@GhostLockScriptRunner.bootId().let { it.isNotEmpty() && it != bootId }
             ) {
                 rebooted = true
                 break
@@ -492,7 +555,7 @@ class GhostLockScriptRunner(
                     .trim()
             }.getOrNull().orEmpty()
             if (cmdline.isEmpty()) continue
-            if (cmdline.contains("gl_exploit") || cmdline.contains("ksu_loader.sh")) return pid
+            if (CHAIN_MARKERS.any { cmdline.contains(it) }) return pid
         }
         return null
     }
