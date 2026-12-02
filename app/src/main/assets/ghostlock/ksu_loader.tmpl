@@ -5,11 +5,14 @@ export PATH=/system/bin:/system/xbin:/vendor/bin:$PATH
 RD=@RUNDIR@
 OUT=$RD/ksu_load.log
 > $OUT
+# SuSFS (loaded after kernelsu.ko) may hide modules from /proc/modules, so
+# treat the live sysfs entry as authoritative too.
+ksu_present() { [ -d /sys/module/kernelsu ] || grep -qi kernelsu /proc/modules; }
 {
   echo "=== loader start ==="; id; getenforce; cut -d. -f1 /proc/uptime
   # The runner is forked on the FIRST root observation — possibly before the
   # permissive arb-write lands. Wait for it here (bounded): without permissive
-  # the policy injection + init_module would just AVC-deny.
+  # the in-kernel policy injection + init_module would just AVC-deny.
   pi=0
   while [ "$(cat /sys/fs/selinux/enforce 2>/dev/null)" != "0" ] && [ $pi -lt 180 ]; do
     sleep 1; pi=$((pi+1))
@@ -92,26 +95,12 @@ OUT=$RD/ksu_load.log
     printf reboot > $RD/cmd_req 2>/dev/null
     echo KSU_LOAD_DONE; exit 1
   fi
-  echo "=== SELinux policy injection (once, before the module load) ==="
-  # Snapshot the PRISTINE policy before any rule goes in: the .ko installs it
-  # as the selinux_hide backup (it can't create one itself — see
-  # selinux-hide-backup.patch). Must precede the magiskpolicy injection below.
-  cat /sys/fs/selinux/policy > $RD/pristine_policy 2>/dev/null \
-    && echo "pristine policy snapshot: $(wc -c < $RD/pristine_policy) bytes"
-  $RD/magiskpolicy --apply $RD/ksu_rules --live 2>&1
-  echo "magiskpolicy exit=$?"
-  ctx=$(/system/bin/sh -c 'cat /proc/self/attr/current' 2>/dev/null)
-  if [ -z "$ctx" ]; then
-    echo "policy check failed (cannot read the process SELinux context) — aborting before the module load"
-    umount /proc/kallsyms 2>/dev/null; rm -f $RD/fake_kallsyms
-    echo $KR > /proc/sys/kernel/kptr_restrict 2>/dev/null
-    echo 1 > /sys/module/module/parameters/sig_enforce 2>/dev/null
-    [ -n "$hp" ] && kill -CONT $hp 2>/dev/null && echo "hisecd resumed after abort"
-    echo "NOTE: the boot_id kernel pointer is still redirected; rebooting via cmd watcher"
-    printf reboot > $RD/cmd_req 2>/dev/null
-    echo KSU_LOAD_DONE; exit 1
-  fi
-  echo "policy injected OK (ctx=$ctx)"
+  echo "=== SELinux policy (kernel-side, during init_module) ==="
+  # KernelSU Next's late-load branch snapshots the PRISTINE policy itself
+  # (backup_sepolicy) and injects the ksu domain/rules from init.c before
+  # returning. Do NOT pre-inject with magiskpolicy here: the kernel's backup
+  # must be the stock policy for the selinux_hide feature to restore it.
+  echo "policy injection deferred to kernelsu.ko (in-kernel apply_kernelsu_rules)"
   echo "=== load_ko (init_module flags=0) ==="
   PO=$(cat /proc/sys/kernel/panic_on_oops 2>/dev/null); PO=${PO:-1}
   echo "panic_on_oops(before)=$PO"
@@ -120,12 +109,12 @@ OUT=$RD/ksu_load.log
   KMSG_PID=$!
   sleep 1
   if [ @ALLOW_SHELL@ = 1 ]; then KSU_PARAMS="allow_shell=1 "; else KSU_PARAMS=""; fi
+  # Only parameters this KernelSU Next fork declares. init_stop and
+  # pristine_policy do not exist here and would fail init_module.
   KSU_PARAMS="${KSU_PARAMS}bootid_ctl=$BOOTID_CTL_RT bootid_buf=$BOOTID_BUF_RT"
-  [ @INITSTOP@ != 0 ] && KSU_PARAMS="$KSU_PARAMS init_stop=@INITSTOP@"
-  [ -s $RD/pristine_policy ] && KSU_PARAMS="$KSU_PARAMS pristine_policy=$RD/pristine_policy"
   echo "ksu params: $KSU_PARAMS"
   if [ @NOLOAD@ = 1 ]; then
-    echo "NOLOAD diag run: policy injected, init_module SKIPPED — watching for post-land death without the module"
+    echo "NOLOAD diag run: init_module SKIPPED — watching for post-land death without the module"
   else
   $RD/load_ko $RD/kernelsu.ko "$KSU_PARAMS" > $RD/loadko_result.log 2>&1
   echo "load_ko_exit=$?"
@@ -134,7 +123,7 @@ OUT=$RD/ksu_load.log
   fi
   echo "=== loadko_result.log ==="; cat $RD/loadko_result.log 2>&1
   echo "=== KSU userspace bring-up ==="
-  if grep -qi kernelsu /proc/modules && [ @STAGES@ = 1 ]; then
+  if ksu_present && [ @STAGES@ = 1 ]; then
     # ZygiskNext must not come up on a late (post-boot) KSU load — it wedges
     # the session. Disable it before the ksud stages; the hotreboot module
     # re-enables and rebuilds it after its soft reboot.
@@ -150,6 +139,18 @@ OUT=$RD/ksu_load.log
     $RD/ksud boot-completed > /dev/null 2>&1; echo "boot-completed exit=$?"
     $RD/ksud install > /dev/null 2>&1; echo "install exit=$?"
     ls -la /data/adb/ksud 2>&1
+    # SuSFS is a separate LKM in this fork (KernelSU Next + susfs_guard_lkm).
+    # KernelSU must be live first; ksud insmod resolves the module's
+    # non-exported symbols through the KSU UAPI (falls back to kallsyms).
+    echo "=== SuSFS guard LKM ==="
+    if [ -f $RD/susfs_guard_lkm.ko ]; then
+      $RD/ksud insmod $RD/susfs_guard_lkm.ko > $RD/susfs_load.log 2>&1
+      echo "susfs_insmod_exit=$?"
+      echo "=== susfs_load.log ==="; cat $RD/susfs_load.log 2>&1
+      [ -d /sys/module/susfs_guard_lkm ] && echo "susfs_guard_lkm present"
+    else
+      echo "susfs_guard_lkm.ko not staged — skipping"
+    fi
     # CN builds: Honor's parseReadAppsPermission (framework PackageParser) calls
     # ActivityManager.isSystemReady() -> LocalServices lookup that only exists
     # in system_server. LSPosed's daemon parses module APKs in its own process,
@@ -162,7 +163,7 @@ OUT=$RD/ksu_load.log
     $RD/ksud resetprop ro.product.locale.region US 2>&1 && echo "locale.region changed (LSPosed daemon fix)"
   else
     echo "module missing or stages disabled — skipping the ksud stages"
-    if ! grep -qi kernelsu /proc/modules; then
+    if ! ksu_present; then
       if [ @NOLOAD@ = 1 ]; then
         echo "no module BY DESIGN (NOLOAD) — staying up so the host watch can see whether the exploit residue alone kills the device"
       else
@@ -175,7 +176,7 @@ OUT=$RD/ksu_load.log
   # the load, so userland is no longer reading a hijacked sysctl while heavy
   # batch ops (partition dumps, pm calls) run.
   echo "=== user batch (per-device post-root ops) ==="
-  if [ -f $RD/user_batch.sh ] && [ @STAGES@ = 1 ]; then sh $RD/user_batch.sh > $RD/user_batch.log 2>&1; echo "user_batch exit=$?"; else echo "user_batch skipped (KSU_STAGES=0 diag)"; fi
+  if [ -f $RD/user_batch.sh ] && [ @STAGES@ = 1 ]; then sh $RD/user_batch.sh > $RD/user_batch.log 2>&1; echo "user_batch exit=$?"; else echo "user_batch skipped (no user_batch.sh staged)"; fi
   echo "=== restore security settings (before re-enabling SELinux) ==="
   echo $PO > /proc/sys/kernel/panic_on_oops 2>&1 && echo -n "panic_on_oops=" && cat /proc/sys/kernel/panic_on_oops 2>&1
   echo 1 > /sys/module/module/parameters/sig_enforce 2>&1 && echo -n "sig_enforce=" && cat /sys/module/module/parameters/sig_enforce 2>&1
@@ -190,9 +191,9 @@ OUT=$RD/ksu_load.log
   # inputs, one-shot payloads (running processes hold their inodes; the
   # kills happen right below). What stays is evidence only.
   rm -f $RD/fake_kallsyms \
-        $RD/loadko_result.log $RD/pristine_policy $RD/ksu_rules \
-        $RD/ksu_runtime.env $RD/cmd_req $RD/exploit $RD/kernelsu.ko \
-        $RD/load_ko $RD/magiskpolicy $RD/ksud $RD/kmsg_dumper
+        $RD/loadko_result.log $RD/ksu_runtime.env $RD/cmd_req \
+        $RD/exploit $RD/kernelsu.ko $RD/susfs_guard_lkm.ko \
+        $RD/load_ko $RD/ksud $RD/kmsg_dumper
   # post-fs-data's sync content is already inlined above; services.log
   # stays — async service output lands there AFTER the inline cat.
   rm -f $RD/stage_post-fs-data.log
@@ -238,8 +239,8 @@ OUT=$RD/ksu_load.log
   # restarts adbd only when it is not yet running with the hook.
   echo "=== late module-stage output (async stragglers) ==="
   tail -n 15 $RD/stage_services.log 2>/dev/null
-  echo "=== final ==="; grep -qi kernelsu /proc/modules && echo "KernelSU module loaded"; cut -d. -f1 /proc/uptime
-  if grep -qi kernelsu /proc/modules && [ @ENFORCE@ = 1 ]; then
+  echo "=== final ==="; ksu_present && echo "KernelSU module loaded"; cut -d. -f1 /proc/uptime
+  if ksu_present && [ @ENFORCE@ = 1 ]; then
     # Last statement: the shell does not survive the flip; the PC-side
     # gate verifies enforcing live.
     echo "=== re-enable SELinux enforcing (last step) ==="

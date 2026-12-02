@@ -17,10 +17,10 @@ import java.util.concurrent.TimeUnit
  * Executes the device-verified Honor 90 GhostLock chain exactly the way
  * honor90-ghostlock's launcher does it:
  *
- *  - stage the prebuilt exploit + the KernelSU v3.3.0 bundle in a fresh
- *    /data/local/tmp rundir,
- *  - render ksu_loader.tmpl with every placeholder (release/setup.sh leaves
- *    @INITSTOP@ unrendered, which makes the module reject an unknown param),
+ *  - stage the prebuilt exploit + the KernelSU Next (susfs LKM) bundle in a
+ *    fresh /data/local/tmp rundir,
+ *  - render ksu_loader.tmpl with every placeholder (an unrendered one would
+ *    end up in a module parameter and make init_module reject the .ko),
  *  - launch the exploit with KSU_RUNDIR; its kernel-SID anchor execs the
  *    loader itself once the cred/permissive writes land,
  *  - watch for the module, the loader DONE marker and the final enforce flip.
@@ -68,13 +68,12 @@ class GhostLockScriptRunner(
         private val PAYLOADS = listOf(
             "exploit",
             "kernelsu.ko",
+            "susfs_guard_lkm.ko",
             "ksud",
             "load_ko",
-            "magiskpolicy",
             "kmsg_dumper",
-            "ksu_rules",
         )
-        private val EXECUTABLES = setOf("exploit", "ksud", "load_ko", "magiskpolicy", "kmsg_dumper")
+        private val EXECUTABLES = setOf("exploit", "ksud", "load_ko", "kmsg_dumper")
 
         /* Command lines of every process the chain can leave behind. Our staged
          * exploit keeps its rundir path (which contains ksu_run_); the anchor,
@@ -94,7 +93,6 @@ class GhostLockScriptRunner(
             "permissive never landed",
             "SLIDE MISMATCH",
             "bind-mount failed",
-            "policy check failed",
             "sig_enforce was not disabled",
         )
 
@@ -322,10 +320,8 @@ class GhostLockScriptRunner(
     }
 
     /**
-     * Every placeholder must be substituted. Unlike release/setup.sh this also
-     * renders @INITSTOP@: left literal, the loader would pass the unknown
-     * `init_stop=@INITSTOP@` module parameter and init_module would reject the
-     * .ko. `0` makes the `[ 0 != 0 ]` guard skip the parameter entirely.
+     * Every placeholder must be substituted: an unrendered one would end up in
+     * a module parameter or a shell test and break the load.
      */
     private fun render(template: String, rundir: File): String {
         val stamp = rundir.name.removePrefix("ksu_run_")
@@ -339,7 +335,6 @@ class GhostLockScriptRunner(
             .replace("@RESUME_HISECD@", "1")
             .replace("@KEEP_KMSG@", "0")
             .replace("@NOLOAD@", "0")
-            .replace("@INITSTOP@", "0")
     }
 
     private fun watch(
@@ -521,15 +516,14 @@ class GhostLockScriptRunner(
 
     private fun launchManager() {
         val packages = (
-            listOf("me.weishu.kernelsu") +
-                ManagerScanner.resolvePackages(null) +
-                "com.rifsxd.ksunext"
+            listOf("com.rifsxd.ksunext", "me.weishu.kernelsu") +
+                ManagerScanner.resolvePackages(null)
             ).distinct()
         val installed = packages.firstOrNull { pkg ->
             runCatching { context.packageManager.getPackageInfo(pkg, 0) }.isSuccess
         }
         if (installed == null) {
-            log("<-> no KernelSU manager installed; install KernelSU v3.3.0 to manage root")
+            log("<-> no KernelSU manager installed; install the KernelSU Next manager (com.rifsxd.ksunext) to manage root")
             return
         }
 
@@ -567,8 +561,8 @@ class GhostLockScriptRunner(
 
     private fun stopManagers() {
         val packages = (
-            ManagerScanner.resolvePackages(null) +
-                "com.rifsxd.ksunext"
+            listOf("com.rifsxd.ksunext", "me.weishu.kernelsu") +
+                ManagerScanner.resolvePackages(null)
             ).distinct()
         for (pkg in packages) {
             val isInstalled = runCatching {
@@ -602,9 +596,15 @@ class GhostLockScriptRunner(
         return null
     }
 
-    private fun moduleLoaded(): Boolean = readText(File("/proc/modules"))
-        .lineSequence()
-        .any { it.substringBefore(' ').equals("kernelsu", ignoreCase = true) }
+    /**
+     * SuSFS can hide modules from /proc/modules once it is loaded, so the
+     * live sysfs entry counts too.
+     */
+    private fun moduleLoaded(): Boolean =
+        File("/sys/module/kernelsu").isDirectory ||
+            readText(File("/proc/modules"))
+                .lineSequence()
+                .any { it.substringBefore(' ').equals("kernelsu", ignoreCase = true) }
 
     private fun selinuxEnforcing(): Boolean =
         readText(File("/sys/fs/selinux/enforce")).trim() == "1"
